@@ -1,74 +1,62 @@
 # ActivePromptWatch
 
-`activepromptwatch` es un wrapper de terminal interactiva escrito en Rust. Ejecuta un programa dentro de una pseudo-terminal, muestra su salida en tiempo real, reenvía las teclas que escribes y avisa cuando detecta una pausa larga o cuando el proceso termina.
+ActivePromptWatch se integra al perfil del usuario de PowerShell. Al abrir PowerShell, el módulo queda cargado y observa los comandos interactivos que escribes normalmente. No tienes que anteponer el ejecutable a cada comando.
 
-**Solo observa y notifica.** Nunca envía `Enter`, respuestas ni aprobaciones por su cuenta.
+**Solo observa y avisa.** Nunca envía teclas, pulsa `Enter` ni aprueba mensajes.
 
 ## Cómo funciona
 
-- Crea una pseudo-terminal (ConPTY en Windows) para que el comando hijo conserve el comportamiento de una sesión de consola interactiva.
-- Copia la salida del proceso a la terminal y reenvía directamente la entrada del teclado al proceso.
-- Emite un aviso cuando no hay actividad durante el umbral configurado. Si detecta texto común de prompt, como `[Y/n]`, `Press Enter` o `Password:`, usa el intervalo más corto de `--prompt-grace`.
-- Emite otro aviso cuando el proceso termina e informa su código de salida.
-- En Windows usa el sonido de alerta del sistema. El texto del aviso también aparece en la terminal.
+- PSReadLine marca el inicio del comando y el prompt de PowerShell marca su finalización.
+- Un auxiliar Rust observa cambios en la pantalla de la consola mientras el comando está activo. Si la pantalla queda quieta, emite un sonido; los textos reconocidos como `[Y/n]`, `Press Enter` o `Password:` usan una espera menor.
+- Al terminar, los comandos que duraron al menos 15 segundos emiten un sonido de finalización.
+- Cada pausa produce un solo aviso hasta que vuelve a cambiar la pantalla.
 
-La detección de pausa es una heurística: un comando que trabaja en silencio puede parecer detenido. Ajusta `--idle` para reducir esos avisos. Cada pausa produce un único aviso; la actividad posterior habilita avisar de una pausa nueva.
+La detección de pausa es heurística: depende de los cambios visibles en la pantalla. Una tarea que no cambia la pantalla durante un periodo largo puede generar un aviso, y un programa que reescribe exactamente el mismo contenido puede no mostrar actividad nueva.
 
 ## Requisitos
 
-- Windows 11 y una terminal interactiva como Windows Terminal, PowerShell o CMD.
-- Rust 1.85 o posterior y Cargo, con el toolchain MSVC de Windows.
+- Windows 11 y PowerShell interactivo con PSReadLine (Windows PowerShell 5.1 o PowerShell 7).
+- Rust 1.85 o posterior, Cargo y el toolchain MSVC de Windows.
+- Para compilar, las herramientas MSVC de C++ y Windows SDK.
 
-## Compilar
+## Compilar e instalar
 
 Desde la carpeta del proyecto:
 
 ```powershell
 cargo build --release
+.\Install-ActivePromptWatch.ps1
 ```
 
-El ejecutable se genera en:
+El instalador copia el ejecutable y el módulo a tu carpeta de módulos de PowerShell, añade una línea de carga al perfil actual y guarda una copia de seguridad del perfil. Después, cierra y vuelve a abrir PowerShell.
 
-```text
-target\release\activepromptwatch.exe
+Si tu política actual es `Restricted`, permite scripts locales para tu cuenta de Windows. No hace falta abrir PowerShell como administrador:
+
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force
+.\Install-ActivePromptWatch.ps1
 ```
 
-Para invocarlo desde cualquier carpeta, agrega `target\release` al `PATH` o copia el `.exe` a una carpeta que ya esté en el `PATH`.
+Esto permite que el perfil cargue el módulo en las próximas sesiones. `RemoteSigned` requiere que los scripts descargados de Internet estén firmados o desbloqueados. Si una directiva de empresa (`MachinePolicy` o `UserPolicy`) controla el equipo, no podrás cambiarla desde tu cuenta; consulta `Get-ExecutionPolicy -List`. El ámbito `Process` solo sirve para una sesión y no permite que el perfil se cargue automáticamente en futuras ventanas.
 
 ## Uso
 
-Las opciones de ActivePromptWatch van antes de `--`. El comando monitoreado y todos sus argumentos van después:
+Una vez instalado, usa PowerShell normalmente. Escribe el mismo comando SSH que ya utilizas, con tu usuario y el nombre o IP reales del servidor. Por ejemplo, si `servidor-produccion` es un alias configurado en `~/.ssh/config`:
 
 ```powershell
-activepromptwatch --idle 90 -- ssh -tt usuario@servidor
+ssh -tt servidor-produccion "sudo apt-get upgrade"
 ```
 
-Para vigilar una actualización remota:
+Valores predeterminados:
+
+- Aviso por inactividad: 120 segundos.
+- Espera para prompts reconocidos: 5 segundos.
+- Aviso de finalización: comandos de 15 segundos o más.
+
+Puedes cambiar esos valores editando `ActivePromptWatch.psm1` en la carpeta `ActivePromptWatch` dentro de `Documents\WindowsPowerShell\Modules` o `Documents\PowerShell\Modules`.
+
+Para quitar la integración del perfil actual, ejecuta:
 
 ```powershell
-activepromptwatch --idle 120 -- ssh -tt usuario@servidor "sudo apt-get upgrade"
+.\Uninstall-ActivePromptWatch.ps1
 ```
-
-También puedes ejecutar una sesión de PowerShell dentro del wrapper:
-
-```powershell
-activepromptwatch --idle 300 -- powershell.exe -NoLogo
-```
-
-Opciones disponibles:
-
-```text
---idle, -i <SEGUNDOS>       Pausa general antes del aviso (por defecto: 90)
---prompt-grace <SEGUNDOS>   Silencio tras un prompt reconocido (por defecto: 5)
---no-bell                   Desactiva el sonido y conserva el aviso visual
---help                      Muestra la ayuda
---version                   Muestra la versión
-```
-
-Ejemplo con ambos intervalos personalizados:
-
-```powershell
-activepromptwatch --idle 180 --prompt-grace 8 -- ssh -tt usuario@servidor "sudo apt-get dist-upgrade"
-```
-
-El wrapper devuelve el código de salida del proceso monitoreado. Para comandos SSH interactivos, `-tt` fuerza la asignación de una pseudo-terminal remota. Si no escuchas el sonido, revisa que Windows o Windows Terminal no tenga silenciadas las alertas del sistema.

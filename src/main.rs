@@ -1,27 +1,23 @@
-use std::ffi::OsString;
-use std::io::{self, Read, Write};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
 use clap::Parser;
-use portable_pty::{
-    Child, CommandBuilder, MasterPty, PtySize, native_pty_system,
-};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "activepromptwatch",
     version,
-    about = "Observa una sesión interactiva y avisa ante pausas o al terminar"
+    about = "Auxiliar de monitoreo para la integración de PowerShell"
 )]
-struct Cli {
-    /// Segundos sin salida ni entrada antes de avisar de una posible pausa.
+struct AgentArgs {
+    /// Segundos sin cambios visibles antes de avisar de una posible pausa.
     #[arg(
         long,
-        short = 'i',
-        default_value_t = 90,
+        hide = true,
+        default_value_t = 120,
         value_name = "SEGUNDOS",
         value_parser = clap::value_parser!(u64).range(1..)
     )]
@@ -30,266 +26,217 @@ struct Cli {
     /// Segundos de silencio tras reconocer texto típico de un prompt.
     #[arg(
         long,
+        hide = true,
         default_value_t = 5,
         value_name = "SEGUNDOS",
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     prompt_grace: u64,
 
-    /// Desactiva el sonido; el aviso seguirá apareciendo en la terminal.
-    #[arg(long)]
-    no_bell: bool,
+    /// Archivo de estado compartido con el módulo PowerShell.
+    #[arg(long, hide = true, value_name = "STATE_FILE")]
+    agent_state: PathBuf,
 
-    /// Comando y argumentos. Deben ir después de `--`.
-    #[arg(last = true, required = true, num_args = 1.., value_name = "COMANDO")]
-    command: Vec<OsString>,
-}
+    /// PID del proceso PowerShell propietario del comando.
+    #[arg(long, hide = true, value_name = "PID")]
+    shell_pid: u32,
 
-#[derive(Debug)]
-enum Activity {
-    Output { prompt_hint: bool },
-    Input,
-}
-
-struct RawModeGuard;
-
-impl Drop for RawModeGuard {
-    fn drop(&mut self) {
-        let _ = crossterm::terminal::disable_raw_mode();
-    }
+    /// No avisar de finalización para comandos más cortos que este valor.
+    #[arg(
+        long,
+        hide = true,
+        default_value_t = 15,
+        value_name = "SEGUNDOS",
+        value_parser = clap::value_parser!(u64)
+    )]
+    min_duration: u64,
 }
 
 fn main() {
-    let code = match run() {
-        Ok(code) => code,
-        Err(error) => {
-            eprintln!("activepromptwatch: {error:#}");
-            1
-        }
-    };
-
-    // `run` has returned, so RawModeGuard has restored the terminal first.
-    std::process::exit(code as i32);
+    run();
 }
 
-fn run() -> Result<u32> {
-    let cli = Cli::parse();
-    let program = cli
-        .command
-        .first()
-        .context("falta el comando después de `--`")?;
-
-    let (columns, rows) = crossterm::terminal::size()
-        .context("se necesita una terminal interactiva para ejecutar el comando")?;
-    let pty_size = PtySize {
-        rows: rows.max(1),
-        cols: columns.max(1),
-        pixel_width: 0,
-        pixel_height: 0,
-    };
-
-    let pty_system = native_pty_system();
-    let pair = pty_system
-        .openpty(pty_size)
-        .context("no se pudo crear la pseudo-terminal")?;
-    let reader = pair
-        .master
-        .try_clone_reader()
-        .context("no se pudo abrir la salida de la pseudo-terminal")?;
-    let writer = pair
-        .master
-        .take_writer()
-        .context("no se pudo abrir la entrada de la pseudo-terminal")?;
-
-    crossterm::terminal::enable_raw_mode()
-        .context("no se pudo activar el modo interactivo de la terminal")?;
-    let _raw_mode = RawModeGuard;
-
-    let mut child_command = CommandBuilder::new(program.clone());
-    for argument in cli.command.iter().skip(1) {
-        child_command.arg(argument.clone());
-    }
-    if std::env::var_os("TERM").is_none() {
-        child_command.env("TERM", "xterm-256color");
-    }
-
-    let mut child = pair
-        .slave
-        .spawn_command(child_command)
-        .with_context(|| format!("no se pudo iniciar {:?}", program))?;
-    drop(pair.slave);
-
-    let (sender, receiver) = mpsc::channel();
-    spawn_output_forwarder(reader, sender.clone())?;
-    spawn_input_forwarder(writer, sender)?;
-
-    monitor(
-        &mut *child,
-        &*pair.master,
-        &receiver,
-        pty_size,
-        Duration::from_secs(cli.idle),
-        Duration::from_secs(cli.prompt_grace),
-        !cli.no_bell,
-    )
+fn run() {
+    let args = AgentArgs::parse();
+    watch_power_shell_command(
+        &args.agent_state,
+        Duration::from_secs(args.idle),
+        Duration::from_secs(args.prompt_grace),
+        Duration::from_secs(args.min_duration),
+        args.shell_pid,
+    );
 }
 
-fn spawn_output_forwarder(
-    mut reader: Box<dyn Read + Send>,
-    sender: Sender<Activity>,
-) -> io::Result<()> {
-    thread::Builder::new()
-        .name("activepromptwatch-output".to_owned())
-        .spawn(move || {
-            let mut stdout = io::stdout();
-            let mut buffer = [0_u8; 4096];
-            let mut recent_output = String::new();
-
-            loop {
-                match reader.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(length) => {
-                        if stdout
-                            .write_all(&buffer[..length])
-                            .and_then(|()| stdout.flush())
-                            .is_err()
-                        {
-                            break;
-                        }
-
-                        recent_output.push_str(&String::from_utf8_lossy(&buffer[..length]));
-                        if recent_output.len() > 2048 {
-                            let keep_from = recent_output.len() - 1024;
-                            let boundary = recent_output
-                                .char_indices()
-                                .find(|(index, _)| *index >= keep_from)
-                                .map(|(index, _)| index)
-                                .unwrap_or(0);
-                            recent_output.drain(..boundary);
-                        }
-
-                        let prompt_hint = looks_like_prompt(&recent_output);
-                        if sender.send(Activity::Output { prompt_hint }).is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-        })?;
-
-    Ok(())
-}
-
-fn spawn_input_forwarder(
-    mut writer: Box<dyn Write + Send>,
-    sender: Sender<Activity>,
-) -> io::Result<()> {
-    thread::Builder::new()
-        .name("activepromptwatch-input".to_owned())
-        .spawn(move || {
-            let mut stdin = io::stdin();
-            let mut buffer = [0_u8; 256];
-
-            loop {
-                match stdin.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(length) => {
-                        if writer
-                            .write_all(&buffer[..length])
-                            .and_then(|()| writer.flush())
-                            .is_err()
-                        {
-                            break;
-                        }
-                        if sender.send(Activity::Input).is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-        })?;
-
-    Ok(())
-}
-
-fn monitor(
-    child: &mut dyn Child,
-    master: &dyn MasterPty,
-    receiver: &Receiver<Activity>,
-    mut pty_size: PtySize,
+fn watch_power_shell_command(
+    state_file: &Path,
     idle_limit: Duration,
     prompt_grace: Duration,
-    ring: bool,
-) -> Result<u32> {
+    min_duration: Duration,
+    shell_pid: u32,
+) {
+    let started = Instant::now();
     let mut last_activity = Instant::now();
-    let mut prompt_pending = false;
+    let mut last_snapshot = console_snapshot();
+    let mut can_observe_console = last_snapshot.is_some();
+    let mut prompt_pending = last_snapshot
+        .as_ref()
+        .is_some_and(|snapshot| looks_like_prompt(&snapshot.prompt_context));
     let mut pause_already_alerted = false;
 
     loop {
-        while let Ok(activity) = receiver.try_recv() {
-            last_activity = Instant::now();
-            pause_already_alerted = false;
-            match activity {
-                Activity::Output { prompt_hint } => prompt_pending = prompt_hint,
-                Activity::Input => prompt_pending = false,
+        if !parent_process_is_running(shell_pid) {
+            let _ = fs::remove_file(state_file);
+            return;
+        }
+
+        if let Some(exit_code) = read_completed_state(state_file) {
+            if started.elapsed() >= min_duration {
+                play_system_sound(if exit_code == 0 { 0x0000 } else { 0x0010 });
             }
+            let _ = fs::remove_file(state_file);
+            return;
         }
 
-        if let Some(status) = child.try_wait().context("falló la espera del proceso")? {
-            let completion = if status.success() {
-                format!("proceso terminado con éxito (código {}).", status.exit_code())
-            } else {
-                format!("proceso terminado con error (código {}).", status.exit_code())
-            };
-            notify(&completion, ring)?;
-            return Ok(status.exit_code());
+        if let Some(snapshot) = console_snapshot() {
+            can_observe_console = true;
+            if last_snapshot.as_ref() != Some(&snapshot) {
+                last_activity = Instant::now();
+                pause_already_alerted = false;
+            }
+            prompt_pending = looks_like_prompt(&snapshot.prompt_context);
+            last_snapshot = Some(snapshot);
         }
 
-        if !pause_already_alerted {
-            let quiet_for = last_activity.elapsed();
+        if can_observe_console && !pause_already_alerted {
             let threshold = if prompt_pending {
                 prompt_grace.min(idle_limit)
             } else {
                 idle_limit
             };
-
-            if quiet_for >= threshold {
-                notify(
-                    "posible espera de entrada o confirmación; revisa la sesión.",
-                    ring,
-                )?;
+            if last_activity.elapsed() >= threshold {
+                ring_bell();
                 pause_already_alerted = true;
             }
         }
 
-        if let Ok((columns, rows)) = crossterm::terminal::size() {
-            let current_size = PtySize {
-                rows: rows.max(1),
-                cols: columns.max(1),
-                pixel_width: 0,
-                pixel_height: 0,
-            };
-            if current_size != pty_size {
-                master
-                    .resize(current_size)
-                    .context("no se pudo actualizar el tamaño de la pseudo-terminal")?;
-                pty_size = current_size;
-            }
-        }
-
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(250));
     }
 }
 
+#[cfg(windows)]
+fn parent_process_is_running(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if process.is_null() {
+        return false;
+    }
+    let running = unsafe { WaitForSingleObject(process, 0) } == WAIT_TIMEOUT;
+    unsafe {
+        let _ = CloseHandle(process);
+    }
+    running
+}
+
+#[cfg(not(windows))]
+fn parent_process_is_running(_pid: u32) -> bool {
+    true
+}
+
+fn read_completed_state(path: &Path) -> Option<i32> {
+    let state = fs::read_to_string(path).ok()?;
+    let mut parts = state.trim().split('\t');
+    if parts.next()? != "DONE" {
+        return None;
+    }
+    parts.next()?.parse().ok()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ConsoleSnapshot {
+    display: String,
+    prompt_context: String,
+}
+
+#[cfg(windows)]
+fn console_snapshot() -> Option<ConsoleSnapshot> {
+    use windows_sys::Win32::System::Console::{
+        CONSOLE_SCREEN_BUFFER_INFO, COORD, GetConsoleScreenBufferInfo, GetStdHandle,
+        ReadConsoleOutputCharacterW, STD_OUTPUT_HANDLE,
+    };
+
+    let output = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if output.is_null() {
+        return None;
+    }
+
+    let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
+    if unsafe { GetConsoleScreenBufferInfo(output, &mut info) } == 0 {
+        return None;
+    }
+
+    let left = info.srWindow.Left;
+    let top = info.srWindow.Top;
+    let width = (i32::from(info.srWindow.Right) - i32::from(left) + 1) as usize;
+    let height = (i32::from(info.srWindow.Bottom) - i32::from(top) + 1) as usize;
+    if width == 0 || height == 0 || width.saturating_mul(height) > 200_000 {
+        return None;
+    }
+
+    let mut display = String::with_capacity(width.saturating_mul(height));
+    let mut prompt_lines = Vec::with_capacity(2);
+    for row in 0..height {
+        let y = top + row as i16;
+        let mut chars = vec![0_u16; width];
+        let mut chars_read = 0_u32;
+        let ok = unsafe {
+            ReadConsoleOutputCharacterW(
+                output,
+                chars.as_mut_ptr(),
+                width as u32,
+                COORD { X: left, Y: y },
+                &mut chars_read,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        chars.truncate(chars_read as usize);
+        let line = String::from_utf16_lossy(&chars);
+        display.push_str(&line);
+        display.push('\n');
+
+        if y == info.dwCursorPosition.Y || y == info.dwCursorPosition.Y.saturating_sub(1) {
+            prompt_lines.push(line.trim_end().to_owned());
+        }
+    }
+
+    display.push_str(&format!(
+        "cursor:{}:{} window:{}:{}:{}:{}",
+        info.dwCursorPosition.X,
+        info.dwCursorPosition.Y,
+        info.srWindow.Left,
+        info.srWindow.Top,
+        info.srWindow.Right,
+        info.srWindow.Bottom
+    ));
+
+    Some(ConsoleSnapshot {
+        display,
+        prompt_context: prompt_lines.join("\n"),
+    })
+}
+
+#[cfg(not(windows))]
+fn console_snapshot() -> Option<ConsoleSnapshot> {
+    None
+}
+
 fn looks_like_prompt(text: &str) -> bool {
-    // Only inspect the current logical line. A prompt printed earlier in the
-    // session must not make later, unrelated silence use the short grace.
-    let current_line = text.rsplit(['\n', '\r']).next().unwrap_or(text);
-    let lower = current_line.to_lowercase();
+    let lower = text.to_lowercase();
     [
         "[y/n]",
         "(y/n)",
@@ -314,25 +261,12 @@ fn looks_like_prompt(text: &str) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
-fn notify(message: &str, ring: bool) -> io::Result<()> {
-    let mut stderr = io::stderr().lock();
-    write!(stderr, "\r\n[ActivePromptWatch] {message}\r\n")?;
-    stderr.flush()?;
-
-    if ring {
-        ring_bell();
-    }
-    Ok(())
-}
-
 #[cfg(windows)]
 fn ring_bell() {
     use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
     use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONEXCLAMATION;
 
-    // If Windows cannot play a system sound, ask the terminal to ring its bell.
-    let played = unsafe { MessageBeep(MB_ICONEXCLAMATION) };
-    if played == 0 {
+    if unsafe { MessageBeep(MB_ICONEXCLAMATION) } == 0 {
         let _ = io::stderr().write_all(b"\x07");
         let _ = io::stderr().flush();
     }
@@ -342,4 +276,18 @@ fn ring_bell() {
 fn ring_bell() {
     let _ = io::stderr().write_all(b"\x07");
     let _ = io::stderr().flush();
+}
+
+#[cfg(windows)]
+fn play_system_sound(sound: u32) {
+    use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+
+    if unsafe { MessageBeep(sound) } == 0 {
+        ring_bell();
+    }
+}
+
+#[cfg(not(windows))]
+fn play_system_sound(_sound: u32) {
+    ring_bell();
 }
