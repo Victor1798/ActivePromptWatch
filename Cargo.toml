@@ -1,0 +1,19 @@
+[package]
+name = "activepromptwatch"
+version = "0.1.0"
+edition = "2024"
+description = "Observa una sesión interactiva y avisa ante pausas o al terminar el proceso"
+license = "MIT"
+
+[[bin]]
+name = "activepromptwatch"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+crossterm = "0.29"
+portable-pty = "0.9"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Diagnostics_Debug", "Win32_UI_WindowsAndMessaging"] }
